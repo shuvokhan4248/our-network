@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"flag"
 	"fmt"
 	"os"
@@ -12,18 +14,32 @@ func main() {
 	mode := flag.String("mode", "server", "run as server or client")
 	address := flag.String("address", transport.DefaultAddress, "TCP address to listen on or connect to")
 	message := flag.String("message", "hello from our-network client", "message sent by the client")
+	certificate := flag.String("cert", "", "server certificate PEM file")
+	key := flag.String("key", "", "server private key PEM file")
+	ca := flag.String("ca", "", "client trusted CA certificate PEM file")
+	serverName := flag.String("server-name", "localhost", "expected server certificate name")
 	flag.Parse()
 
 	switch *mode {
 	case "server":
+		config, err := loadServerTLSConfig(*certificate, *key)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 		fmt.Printf("our-network server listening on %s\n", *address)
-		if err := transport.ListenAndServeOnce(*address, []byte("hello from our-network server")); err != nil {
+		if err := transport.ListenAndServeOnce(*address, config, []byte("hello from our-network server")); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 		fmt.Println("client exchange completed")
 	case "client":
-		response, err := transport.Exchange(*address, []byte(*message))
+		config, err := loadClientTLSConfig(*ca, *serverName)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		response, err := transport.Exchange(*address, config, []byte(*message))
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -33,4 +49,30 @@ func main() {
 		fmt.Fprintf(os.Stderr, "unsupported mode %q: use server or client\n", *mode)
 		os.Exit(2)
 	}
+}
+
+func loadServerTLSConfig(certificateFile, keyFile string) (*tls.Config, error) {
+	if certificateFile == "" || keyFile == "" {
+		return nil, fmt.Errorf("server requires -cert and -key")
+	}
+	certificate, err := tls.LoadX509KeyPair(certificateFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load server certificate: %w", err)
+	}
+	return &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS13}, nil
+}
+
+func loadClientTLSConfig(caFile, serverName string) (*tls.Config, error) {
+	if caFile == "" {
+		return nil, fmt.Errorf("client requires -ca")
+	}
+	certificatePEM, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("read client CA certificate: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(certificatePEM) {
+		return nil, fmt.Errorf("parse client CA certificate")
+	}
+	return &tls.Config{RootCAs: pool, ServerName: serverName, MinVersion: tls.VersionTLS13}, nil
 }

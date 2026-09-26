@@ -1,12 +1,16 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
+	"github.com/shuvokhan4248/our-network/internal/gateway"
 	"github.com/shuvokhan4248/our-network/internal/transport"
 )
 
@@ -18,6 +22,7 @@ func main() {
 	key := flag.String("key", "", "server private key PEM file")
 	ca := flag.String("ca", "", "client trusted CA certificate PEM file")
 	serverName := flag.String("server-name", "localhost", "expected server certificate name")
+	heartbeatInterval := flag.Duration("heartbeat-interval", gateway.DefaultHeartbeatInterval, "gateway heartbeat interval")
 	flag.Parse()
 
 	switch *mode {
@@ -45,8 +50,31 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("server response: %s\n", response)
+	case "gateway":
+		config, err := loadClientTLSConfig(*ca, *serverName)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		agent, err := gateway.New(gateway.Config{
+			ServerAddress:     *address,
+			TLSConfig:         config,
+			HeartbeatInterval: *heartbeatInterval,
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		fmt.Printf("our-network gateway connecting to %s\n", *address)
+		if err := agent.Run(ctx); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println("gateway shutdown completed")
 	default:
-		fmt.Fprintf(os.Stderr, "unsupported mode %q: use server or client\n", *mode)
+		fmt.Fprintf(os.Stderr, "unsupported mode %q: use server, client, or gateway\n", *mode)
 		os.Exit(2)
 	}
 }

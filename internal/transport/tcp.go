@@ -125,17 +125,10 @@ func ServeConnection(connection net.Conn, response []byte) error {
 }
 
 func Exchange(address string, config *tls.Config, payload []byte) ([]byte, error) {
-	config, err := secureConfig(config)
+	session, err := Dial(address, config)
 	if err != nil {
 		return nil, err
 	}
-
-	dialer := tls.Dialer{Config: config, NetDialer: &net.Dialer{Timeout: DialTimeout}}
-	connection, err := dialer.Dial("tcp", address)
-	if err != nil {
-		return nil, fmt.Errorf("connect to %s: %w", address, err)
-	}
-	session := NewSession(connection)
 	defer session.Close()
 
 	if err := session.Send(protocol.NewMessage(protocol.MessageTypeData, payload)); err != nil {
@@ -149,6 +142,20 @@ func Exchange(address string, config *tls.Config, payload []byte) ([]byte, error
 		return nil, fmt.Errorf("unexpected response type: %d", response.Type)
 	}
 	return response.Payload, nil
+}
+
+func Dial(address string, config *tls.Config) (*Session, error) {
+	config, err := secureConfig(config)
+	if err != nil {
+		return nil, err
+	}
+
+	dialer := tls.Dialer{Config: config, NetDialer: &net.Dialer{Timeout: DialTimeout}}
+	connection, err := dialer.Dial("tcp", address)
+	if err != nil {
+		return nil, fmt.Errorf("connect to %s: %w", address, err)
+	}
+	return NewSession(connection), nil
 }
 
 func secureConfig(config *tls.Config) (*tls.Config, error) {

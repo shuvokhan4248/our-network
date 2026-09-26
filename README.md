@@ -38,6 +38,29 @@ The client should print:
 server response: hello from our-network server
 ```
 
+## Windows home gateway agent
+
+The gateway agent creates an outbound TLS 1.3 control connection to the server
+and sends periodic heartbeats. It does not forward LAN traffic yet.
+
+Run the server in one terminal using the development certificate:
+
+```sh
+go run ./cmd/our-network -mode server \
+	-address 127.0.0.1:9000 -cert dev-cert.pem -key dev-key.pem
+```
+
+Run the gateway agent in another terminal:
+
+```sh
+go run ./cmd/our-network -mode gateway \
+	-address 127.0.0.1:9000 -ca dev-cert.pem \
+	-server-name localhost -heartbeat-interval 5s
+```
+
+Press `Ctrl+C` in the gateway terminal to send a clean shutdown message. The
+server then exits after completing that connection.
+
 To use a different local address or message, pass the same address to both
 processes:
 
@@ -51,6 +74,7 @@ go run ./cmd/our-network -mode client -address 127.0.0.1:9100 \
 The previous plaintext invocation without certificate flags is intentionally no
 longer supported. This prototype does not provide IP tunneling, a virtual
 network adapter, NAT traversal, relay infrastructure, or production VPN
-functionality. The self-signed certificate commands above are for local
-development only; production identity and certificate management still need to
-be designed and reviewed.
+functionality. The gateway has no automatic reconnect, LAN forwarding, routing
+changes, or Windows virtual network adapter. The self-signed certificate
+commands above are for local development only; production identity and
+certificate management still need to be designed and reviewed.

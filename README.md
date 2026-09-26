@@ -41,13 +41,28 @@ server response: hello from our-network server
 ## Windows home gateway agent
 
 The gateway agent creates an outbound TLS 1.3 control connection to the server
-and sends periodic heartbeats. It does not forward LAN traffic yet.
+and performs authenticated registration before sending periodic heartbeats. It
+does not forward LAN traffic yet.
 
-Run the server in one terminal using the development certificate:
+Generate a gateway identity once. The command refuses to overwrite an existing
+private-key file:
 
 ```sh
-go run ./cmd/our-network -mode server \
-	-address 127.0.0.1:9000 -cert dev-cert.pem -key dev-key.pem
+go run ./cmd/our-network -mode generate-identity \
+	-identity-key gateway-key.pem
+```
+
+Copy the printed fingerprint into a trusted allowlist file, for example
+`trusted-gateways.txt`. The control server accepts only fingerprints listed in
+that file.
+
+Run the long-running control server in one terminal using the development
+certificate and allowlist:
+
+```sh
+go run ./cmd/our-network -mode control-server \
+	-address 127.0.0.1:9000 -cert dev-cert.pem -key dev-key.pem \
+	-trusted-gateways trusted-gateways.txt
 ```
 
 Run the gateway agent in another terminal:
@@ -55,7 +70,8 @@ Run the gateway agent in another terminal:
 ```sh
 go run ./cmd/our-network -mode gateway \
 	-address 127.0.0.1:9000 -ca dev-cert.pem \
-	-server-name localhost -heartbeat-interval 5s
+	-server-name localhost -identity-key gateway-key.pem \
+	-registration-timeout 10s -heartbeat-interval 5s
 ```
 
 Press `Ctrl+C` in the gateway terminal to send a clean shutdown message. The
@@ -72,9 +88,10 @@ go run ./cmd/our-network -mode client -address 127.0.0.1:9100 \
 ```
 
 The previous plaintext invocation without certificate flags is intentionally no
-longer supported. This prototype does not provide IP tunneling, a virtual
-network adapter, NAT traversal, relay infrastructure, or production VPN
-functionality. The gateway has no automatic reconnect, LAN forwarding, routing
-changes, or Windows virtual network adapter. The self-signed certificate
-commands above are for local development only; production identity and
-certificate management still need to be designed and reviewed.
+longer supported. This milestone provides authenticated gateway registration
+only. It does not provide client association, IP tunneling, a virtual network
+adapter, NAT traversal, relay infrastructure, full-tunnel routing, automatic
+reconnect, LAN forwarding, or routing changes. The self-signed certificate and
+file allowlist commands above are for local development only; production
+identity storage, rotation, authorization, and security review still need to be
+designed.

@@ -1,19 +1,23 @@
 package transport
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/shuvokhan4248/our-network/internal/protocol"
 )
 
 const (
-	DefaultAddress = "127.0.0.1:9000"
-	DialTimeout    = 5 * time.Second
+	DefaultAddress           = "127.0.0.1:9000"
+	DialTimeout              = 5 * time.Second
+	HandshakeTimeout         = 5 * time.Second
+	MaxConcurrentConnections = 128
 )
 
 var (
@@ -73,6 +77,55 @@ func (session *Session) Close() error {
 	return closeErr
 }
 
+func (session *Session) SetDeadline(deadline time.Time) error {
+	return session.connection.SetDeadline(deadline)
+}
+
+func (session *Session) Abort() error {
+	return session.connection.Close()
+}
+
+type TLSListener struct {
+	listener    net.Listener
+	initialized bool
+}
+
+func NewTLSListener(listener net.Listener, config *tls.Config) (*TLSListener, error) {
+	if listener == nil {
+		return nil, errors.New("nil listener")
+	}
+	config, err := secureConfig(config)
+	if err != nil {
+		return nil, err
+	}
+	return &TLSListener{listener: tls.NewListener(listener, config), initialized: true}, nil
+}
+
+func (listener *TLSListener) Accept() (net.Conn, error) {
+	if listener == nil || !listener.initialized {
+		return nil, errors.New("uninitialized TLS listener")
+	}
+	return listener.listener.Accept()
+}
+
+func (listener *TLSListener) Close() error {
+	if listener == nil || !listener.initialized {
+		return nil
+	}
+	return listener.listener.Close()
+}
+
+func (listener *TLSListener) Addr() net.Addr {
+	if listener == nil || !listener.initialized {
+		return nil
+	}
+	return listener.listener.Addr()
+}
+
+func (listener *TLSListener) IsTLSListener() bool {
+	return listener != nil && listener.initialized
+}
+
 func ListenAndServeOnce(address string, config *tls.Config, response []byte) error {
 	config, err := secureConfig(config)
 	if err != nil {
@@ -91,6 +144,93 @@ func ListenAndServeOnce(address string, config *tls.Config, response []byte) err
 	}
 	defer connection.Close()
 	return ServeConnection(connection, response)
+}
+
+func ListenAndServe(ctx context.Context, address string, config *tls.Config, handler func(*Session) error) error {
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", address, err)
+	}
+	tlsListener, err := NewTLSListener(listener, config)
+	if err != nil {
+		_ = listener.Close()
+		return err
+	}
+	return ServeListener(ctx, tlsListener, handler)
+}
+
+func ServeListener(ctx context.Context, listener net.Listener, handler func(*Session) error) error {
+	return serveListener(ctx, listener, handler, false)
+}
+
+func ServeTLSListener(ctx context.Context, listener *TLSListener, handler func(*Session) error) error {
+	if listener == nil || !listener.IsTLSListener() {
+		return errors.New("uninitialized TLS listener")
+	}
+	return serveListener(ctx, listener, handler, true)
+}
+
+func serveListener(ctx context.Context, listener net.Listener, handler func(*Session) error, requireTLS bool) error {
+	if ctx == nil || listener == nil || handler == nil {
+		return errors.New("invalid listener server configuration")
+	}
+	defer listener.Close()
+	connectionSlots := make(chan struct{}, MaxConcurrentConnections)
+	var waitGroup sync.WaitGroup
+	var activeConnections sync.Map
+	shutdown := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = listener.Close()
+			activeConnections.Range(func(key, _ any) bool {
+				_ = key.(net.Conn).Close()
+				return true
+			})
+		case <-shutdown:
+		}
+	}()
+	defer close(shutdown)
+
+	for {
+		connection, err := listener.Accept()
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				waitGroup.Wait()
+				return nil
+			default:
+				waitGroup.Wait()
+				return fmt.Errorf("accept connection: %w", err)
+			}
+		}
+		select {
+		case connectionSlots <- struct{}{}:
+		default:
+			_ = connection.Close()
+			continue
+		}
+		activeConnections.Store(connection, struct{}{})
+		waitGroup.Add(1)
+		go func() {
+			defer waitGroup.Done()
+			defer func() { <-connectionSlots }()
+			defer activeConnections.Delete(connection)
+			if tlsConnection, ok := connection.(*tls.Conn); ok {
+				_ = tlsConnection.SetDeadline(time.Now().Add(HandshakeTimeout))
+				if err := tlsConnection.HandshakeContext(ctx); err != nil {
+					_ = connection.Close()
+					return
+				}
+				_ = tlsConnection.SetDeadline(time.Time{})
+			} else if requireTLS {
+				_ = connection.Close()
+				return
+			}
+			_ = handler(NewSession(connection))
+			_ = connection.Close()
+		}()
+	}
 }
 
 func ServeConnection(connection net.Conn, response []byte) error {

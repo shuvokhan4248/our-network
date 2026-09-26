@@ -19,6 +19,11 @@ const (
 	MessageTypeHeartbeat
 	MessageTypeHeartbeatAck
 	MessageTypeShutdown
+	MessageTypeGatewayRegisterRequest
+	MessageTypeGatewayRegisterChallenge
+	MessageTypeGatewayRegisterProof
+	MessageTypeGatewayRegisterResponse
+	MessageTypeControlError
 )
 
 type Message struct {
@@ -86,5 +91,5 @@ func DecodeMessage(data []byte) (Message, error) {
 }
 
 func validMessageType(messageType MessageType) bool {
-	return messageType >= MessageTypeData && messageType <= MessageTypeShutdown
+	return messageType >= MessageTypeData && messageType <= MessageTypeControlError
 }

@@ -32,6 +32,7 @@ var (
 )
 
 const registrationChallengeDomain = "our-network/gateway-registration/v1\x00"
+const clientRegistrationDomain = "our-network/client-registration/v1\x00"
 
 type KeyPair struct {
 	privateKey ed25519.PrivateKey
@@ -169,6 +170,17 @@ func (keyPair *KeyPair) SignRegistrationTranscript(requestID, challenge []byte) 
 	return ed25519.Sign(keyPair.privateKey, transcript), nil
 }
 
+func (keyPair *KeyPair) SignClientRegistrationTranscript(requestID, challenge []byte) ([]byte, error) {
+	if keyPair == nil || len(keyPair.privateKey) != ed25519.PrivateKeySize {
+		return nil, ErrInvalidKey
+	}
+	transcript, err := registrationTranscriptWithDomain(clientRegistrationDomain, requestID, keyPair.publicKey, challenge)
+	if err != nil {
+		return nil, err
+	}
+	return ed25519.Sign(keyPair.privateKey, transcript), nil
+}
+
 func VerifyRegistrationChallenge(publicKey ed25519.PublicKey, challenge, signature []byte) error {
 	if len(publicKey) != ed25519.PublicKeySize {
 		return ErrInvalidPublicKey
@@ -203,13 +215,34 @@ func VerifyRegistrationTranscript(publicKey ed25519.PublicKey, requestID, challe
 	return nil
 }
 
+func VerifyClientRegistrationTranscript(publicKey ed25519.PublicKey, requestID, challenge, signature []byte) error {
+	if len(publicKey) != ed25519.PublicKeySize {
+		return ErrInvalidPublicKey
+	}
+	if len(signature) != ed25519.SignatureSize {
+		return ErrInvalidSignature
+	}
+	transcript, err := registrationTranscriptWithDomain(clientRegistrationDomain, requestID, publicKey, challenge)
+	if err != nil {
+		return err
+	}
+	if !ed25519.Verify(publicKey, transcript, signature) {
+		return ErrInvalidSignature
+	}
+	return nil
+}
+
 func RegistrationTranscript(requestID []byte, publicKey ed25519.PublicKey, challenge []byte) ([]byte, error) {
+	return registrationTranscriptWithDomain(registrationChallengeDomain, requestID, publicKey, challenge)
+}
+
+func registrationTranscriptWithDomain(domain string, requestID []byte, publicKey ed25519.PublicKey, challenge []byte) ([]byte, error) {
 	if len(requestID) != RegistrationRequestIDSize || len(publicKey) != ed25519.PublicKeySize || len(challenge) != RegistrationChallengeSize {
 		return nil, ErrInvalidChallenge
 	}
 	fingerprint := sha256.Sum256(publicKey)
-	transcript := make([]byte, len(registrationChallengeDomain)+2+len(requestID)+2+len(fingerprint)+4+len(challenge))
-	offset := copy(transcript, registrationChallengeDomain)
+	transcript := make([]byte, len(domain)+2+len(requestID)+2+len(fingerprint)+4+len(challenge))
+	offset := copy(transcript, domain)
 	binary.BigEndian.PutUint16(transcript[offset:], uint16(len(requestID)))
 	offset += 2
 	offset += copy(transcript[offset:], requestID)

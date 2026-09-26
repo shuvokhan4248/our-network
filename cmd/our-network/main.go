@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/shuvokhan4248/our-network/internal/client"
 	"github.com/shuvokhan4248/our-network/internal/control"
 	"github.com/shuvokhan4248/our-network/internal/gateway"
 	"github.com/shuvokhan4248/our-network/internal/identity"
@@ -26,7 +27,7 @@ const (
 )
 
 func main() {
-	mode := flag.String("mode", "server", "run as server, client, gateway, control-server, or generate-identity")
+	mode := flag.String("mode", "server", "run as server, client, gateway, remote-client, control-server, or generate-identity")
 	address := flag.String("address", transport.DefaultAddress, "TCP address to listen on or connect to")
 	message := flag.String("message", "hello from our-network client", "message sent by the client")
 	certificate := flag.String("cert", "", "server certificate PEM file")
@@ -36,6 +37,9 @@ func main() {
 	heartbeatInterval := flag.Duration("heartbeat-interval", gateway.DefaultHeartbeatInterval, "gateway heartbeat interval")
 	identityKey := flag.String("identity-key", "", "gateway Ed25519 private key PEM file")
 	trustedGatewayFile := flag.String("trusted-gateways", "", "file containing trusted gateway SHA-256 fingerprints")
+	trustedClientFile := flag.String("trusted-clients", "", "file containing trusted client SHA-256 fingerprints")
+	clientAuthorizationFile := flag.String("client-authorizations", "", "file containing client and gateway fingerprint pairs")
+	gatewayFingerprint := flag.String("gateway", "", "gateway fingerprint requested by remote-client")
 	registrationTimeout := flag.Duration("registration-timeout", control.RegistrationTimeout, "gateway registration timeout")
 	flag.Parse()
 
@@ -84,6 +88,34 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("server response: %s\n", response)
+	case "remote-client":
+		config, err := loadClientTLSConfig(*ca, *serverName)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if *identityKey == "" || *gatewayFingerprint == "" {
+			fmt.Fprintln(os.Stderr, "remote-client requires -identity-key and -gateway")
+			os.Exit(1)
+		}
+		clientIdentity, err := identity.Load(*identityKey)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		remoteClient, err := client.New(client.Config{ServerAddress: *address, TLSConfig: config, Identity: clientIdentity, Gateway: *gatewayFingerprint, Timeout: *registrationTimeout, HeartbeatInterval: *heartbeatInterval})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		result, err := remoteClient.Run(ctx)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Printf("client associated with gateway %s\n", result.GatewayFingerprint)
 	case "gateway":
 		config, err := loadClientTLSConfig(*ca, *serverName)
 		if err != nil {
@@ -134,7 +166,22 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-		server, err := control.NewServerWithConfig(registry, config, control.ServerConfig{
+		trustedClients, err := loadFingerprintList(*trustedClientFile, "control-server requires -trusted-clients")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		authorizations, err := loadAuthorizations(*clientAuthorizationFile)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		clientRegistry, err := control.NewClientRegistry(trustedClients, authorizations)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		server, err := control.NewServerWithRegistries(registry, clientRegistry, config, control.ServerConfig{
 			RegistrationTimeout:   *registrationTimeout,
 			RegisteredReadTimeout: control.RegisteredReadTimeout,
 		})
@@ -150,7 +197,7 @@ func main() {
 			os.Exit(1)
 		}
 	default:
-		fmt.Fprintf(os.Stderr, "unsupported mode %q: use server, client, gateway, control-server, or generate-identity\n", *mode)
+		fmt.Fprintf(os.Stderr, "unsupported mode %q: use server, client, gateway, remote-client, control-server, or generate-identity\n", *mode)
 		os.Exit(2)
 	}
 }
@@ -182,8 +229,12 @@ func loadClientTLSConfig(caFile, serverName string) (*tls.Config, error) {
 }
 
 func loadTrustedFingerprints(path string) ([]string, error) {
+	return loadFingerprintList(path, "control-server requires -trusted-gateways")
+}
+
+func loadFingerprintList(path, emptyMessage string) ([]string, error) {
 	if path == "" {
-		return nil, fmt.Errorf("control-server requires -trusted-gateways")
+		return nil, fmt.Errorf("%s", emptyMessage)
 	}
 	file, err := os.Open(path)
 	if err != nil {
@@ -223,4 +274,48 @@ func loadTrustedFingerprints(path string) ([]string, error) {
 		return nil, fmt.Errorf("trusted gateway file exceeds %d bytes", MaxTrustedGatewayFileSize)
 	}
 	return fingerprints, nil
+}
+
+func loadAuthorizations(path string) (map[string][]string, error) {
+	if path == "" {
+		return nil, fmt.Errorf("control-server requires -client-authorizations")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("read client authorization file: %w", err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat client authorization file: %w", err)
+	}
+	if info.Size() > MaxTrustedGatewayFileSize {
+		return nil, fmt.Errorf("client authorization file exceeds %d bytes", MaxTrustedGatewayFileSize)
+	}
+	scanner := bufio.NewScanner(io.LimitReader(file, MaxTrustedGatewayFileSize+1))
+	scanner.Buffer(make([]byte, MaxTrustedGatewayLineSize), MaxTrustedGatewayLineSize)
+	authorizations := make(map[string][]string)
+	lineCount := 0
+	for scanner.Scan() {
+		lineCount++
+		if lineCount > MaxTrustedGatewayLines {
+			return nil, fmt.Errorf("client authorization file exceeds %d lines", MaxTrustedGatewayLines)
+		}
+		parts := strings.Fields(scanner.Text())
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("client authorization must contain two fingerprints")
+		}
+		authorizations[parts[0]] = append(authorizations[parts[0]], parts[1])
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("read client authorization file: %w", err)
+	}
+	finalInfo, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat client authorization file: %w", err)
+	}
+	if finalInfo.Size() > MaxTrustedGatewayFileSize {
+		return nil, fmt.Errorf("client authorization file exceeds %d bytes", MaxTrustedGatewayFileSize)
+	}
+	return authorizations, nil
 }

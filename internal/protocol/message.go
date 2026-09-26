@@ -24,6 +24,12 @@ const (
 	MessageTypeGatewayRegisterProof
 	MessageTypeGatewayRegisterResponse
 	MessageTypeControlError
+	MessageTypeClientRegisterRequest
+	MessageTypeClientRegisterChallenge
+	MessageTypeClientRegisterProof
+	MessageTypeClientRegisterResponse
+	MessageTypeClientAssociateRequest
+	MessageTypeClientAssociateResponse
 )
 
 type Message struct {
@@ -91,5 +97,5 @@ func DecodeMessage(data []byte) (Message, error) {
 }
 
 func validMessageType(messageType MessageType) bool {
-	return messageType >= MessageTypeData && messageType <= MessageTypeControlError
+	return messageType >= MessageTypeData && messageType <= MessageTypeClientAssociateResponse
 }

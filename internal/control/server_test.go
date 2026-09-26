@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	clientagent "github.com/shuvokhan4248/our-network/internal/client"
 	"github.com/shuvokhan4248/our-network/internal/identity"
 	"github.com/shuvokhan4248/our-network/internal/protocol"
 	"github.com/shuvokhan4248/our-network/internal/transport"
@@ -122,6 +123,142 @@ func TestServerRejectsMalformedRegistration(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = session.Close()
+}
+
+func TestServerAuthenticatesClientAndAuthorizesAssociation(t *testing.T) {
+	gatewayKey, err := identity.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientKey, err := identity.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gatewayFingerprint, err := gatewayKey.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientFingerprint, err := clientKey.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gatewayRegistry, err := NewRegistry([]string{gatewayFingerprint})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gatewayServer, gatewayPeer := net.Pipe()
+	defer gatewayServer.Close()
+	defer gatewayPeer.Close()
+	if _, _, err := gatewayRegistry.Register(gatewayKey.PublicKey(), transport.NewSession(gatewayServer)); err != nil {
+		t.Fatal(err)
+	}
+	clientRegistry, err := NewClientRegistry([]string{clientFingerprint}, map[string][]string{clientFingerprint: []string{gatewayFingerprint}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConfig, clientTLS := testTLSConfigs(t)
+	server, err := NewServerWithRegistries(gatewayRegistry, clientRegistry, serverConfig, ServerConfig{RegistrationTimeout: time.Second, RegisteredReadTimeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := transport.NewTLSListener(rawListener, serverConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer listener.Close()
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.ServeListener(ctx, listener) }()
+	agent, err := clientagent.New(clientagent.Config{ServerAddress: listener.Addr().String(), TLSConfig: clientTLS, Identity: clientKey, Gateway: gatewayFingerprint, Timeout: time.Second, HeartbeatInterval: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientContext, clientCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer clientCancel()
+	result, err := agent.Run(clientContext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.GatewayFingerprint != gatewayFingerprint {
+		t.Fatalf("got %q, want %q", result.GatewayFingerprint, gatewayFingerprint)
+	}
+	cancel()
+	if err := <-serverDone; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestServerRejectsUnknownAndUnauthorizedClients(t *testing.T) {
+	trustedClient, err := identity.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknownClient, err := identity.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gatewayKey, err := identity.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientFingerprint, err := trustedClient.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gatewayFingerprint, err := gatewayKey.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gatewayRegistry, err := NewRegistry([]string{gatewayFingerprint})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gatewayServer, gatewayPeer := net.Pipe()
+	defer gatewayServer.Close()
+	defer gatewayPeer.Close()
+	if _, _, err := gatewayRegistry.Register(gatewayKey.PublicKey(), transport.NewSession(gatewayServer)); err != nil {
+		t.Fatal(err)
+	}
+	clientRegistry, err := NewClientRegistry([]string{clientFingerprint}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConfig, clientTLS := testTLSConfigs(t)
+	server, err := NewServerWithRegistries(gatewayRegistry, clientRegistry, serverConfig, ServerConfig{RegistrationTimeout: time.Second, RegisteredReadTimeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := transport.NewTLSListener(rawListener, serverConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer listener.Close()
+	go func() { _ = server.ServeListener(ctx, listener) }()
+	unknown, err := clientagent.New(clientagent.Config{ServerAddress: listener.Addr().String(), TLSConfig: clientTLS, Identity: unknownClient, Gateway: gatewayFingerprint, Timeout: time.Second, HeartbeatInterval: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unknown.Run(context.Background()); err == nil {
+		t.Fatal("unknown client was accepted")
+	}
+	unauthorized, err := clientagent.New(clientagent.Config{ServerAddress: listener.Addr().String(), TLSConfig: clientTLS, Identity: trustedClient, Gateway: gatewayFingerprint, Timeout: time.Second, HeartbeatInterval: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unauthorized.Run(context.Background()); err == nil {
+		t.Fatal("unauthorized association was accepted")
+	}
 }
 
 func TestServerRejectsPlainListenerBeforeAccepting(t *testing.T) {

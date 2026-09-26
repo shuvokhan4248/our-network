@@ -24,6 +24,7 @@ var ErrTLSListenerRequired = errors.New("control server requires a transport TLS
 
 type Server struct {
 	Registry              *Registry
+	ClientRegistry        *ClientRegistry
 	TLSConfig             *tls.Config
 	RegistrationTimeout   time.Duration
 	RegisteredReadTimeout time.Duration
@@ -56,6 +57,15 @@ func NewServerWithConfig(registry *Registry, tlsConfig *tls.Config, serverConfig
 	}, nil
 }
 
+func NewServerWithRegistries(registry *Registry, clients *ClientRegistry, tlsConfig *tls.Config, serverConfig ServerConfig) (*Server, error) {
+	server, err := NewServerWithConfig(registry, tlsConfig, serverConfig)
+	if err != nil {
+		return nil, err
+	}
+	server.ClientRegistry = clients
+	return server, nil
+}
+
 func (server *Server) ListenAndServe(ctx context.Context, address string) error {
 	return transport.ListenAndServe(ctx, address, server.TLSConfig, server.handleSession)
 }
@@ -69,6 +79,24 @@ func (server *Server) ServeListener(ctx context.Context, listener net.Listener) 
 }
 
 func (server *Server) handleSession(session *transport.Session) error {
+	if err := session.SetDeadline(time.Now().Add(server.RegistrationTimeout)); err != nil {
+		return err
+	}
+	firstMessage, err := session.Receive()
+	if err != nil {
+		return fmt.Errorf("receive initial control message: %w", err)
+	}
+	switch firstMessage.Type {
+	case protocol.MessageTypeGatewayRegisterRequest:
+		return server.handleGatewaySession(session, firstMessage)
+	case protocol.MessageTypeClientRegisterRequest:
+		return server.handleClientSession(session, firstMessage)
+	default:
+		return fmt.Errorf("unexpected initial control message type: %d", firstMessage.Type)
+	}
+}
+
+func (server *Server) handleGatewaySession(session *transport.Session, requestMessage protocol.Message) error {
 	var fingerprint string
 	registered := false
 	var registration *Registration
@@ -81,16 +109,6 @@ func (server *Server) handleSession(session *transport.Session) error {
 		}
 	}()
 
-	if err := session.SetDeadline(time.Now().Add(server.RegistrationTimeout)); err != nil {
-		return err
-	}
-	requestMessage, err := session.Receive()
-	if err != nil {
-		return fmt.Errorf("receive registration request: %w", err)
-	}
-	if requestMessage.Type != protocol.MessageTypeGatewayRegisterRequest {
-		return fmt.Errorf("unexpected registration message type: %d", requestMessage.Type)
-	}
 	request, err := protocol.DecodeGatewayRegisterRequest(requestMessage.Payload)
 	if err != nil {
 		return sendRegistrationError(session, request.RequestID, err)
